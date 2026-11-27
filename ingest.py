@@ -43,6 +43,8 @@ ingest.py — сбор исходных данных и наполнение в�
 """
 
 import hashlib
+import html
+import re
 from pathlib import Path
 
 import config
@@ -69,41 +71,116 @@ READERS = {".txt": read_txt, ".md": read_txt, ".pdf": read_pdf}
 # --- Ваша часть (П2) ---
 
 def clean_text(text: str) -> str:
-    r"""Очистить сырой текст перед нарезкой.
-
-    Что обычно нужно убрать: разрывы слов по переносу строки, повторяющиеся
-    колонтитулы, номера страниц отдельной строкой, цепочки пробелов и пустых строк.
-
-    Подсказка: начните с re.sub(r"-\n", "", text) и r"\s+" -> " ", посмотрите
-    на результат глазами и добавьте правила под свои исходные данные.
-    """
-    raise NotImplementedError("П2: реализуйте очистку текста")
+    """Убрать артефакты извлечения, сохранив нумерацию пунктов и полей."""
+    text = html.unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\xa0", " ").replace("\u200b", "")
+    text = re.sub(r"\xad[ \t]*\n[ \t]*", "", text).replace("\xad", "")
+    # В правилах номер страницы напечатан первой строкой, включая пустые поля.
+    text = re.sub(r"\A\s*\d{1,3}[ \t]*\n", "", text, count=1)
+    # Из оглавления удаляем строки с лидерами и номерами страниц.
+    text = re.sub(r"(?m)^.*\.{4,}[ \t]*\d+[ \t]*$", "", text)
+    text = re.sub(r"(?im)^[ \t]*оглавление[ \t]*$", "", text)
+    # В этих составных словах дефис является частью написания.
+    text = re.sub(r"(?i)\b(дорожно|транспортно|гражданско|купли|приема|приёма)"
+                  r"-[ \t]*\n[ \t]*(?=[а-яё])", r"\1-", text)
+    text = re.sub(r"(?<=[а-яёА-ЯЁ])-[ \t]*\n[ \t]*(?=[а-яё])", "", text)
+    text = re.sub(r"[ \t]+([,;:])", r"\1", text)
+    return " ".join(text.split())
 
 
 def chunk_text(text: str, size: int = config.CHUNK_SIZE,
                overlap: int = config.CHUNK_OVERLAP) -> list[str]:
-    """Нарезать текст на чанки размером size с перекрытием overlap.
+    """Окна в символах. Последнее окно заканчивается вместе с текстом."""
+    if size <= 0 or overlap < 0 or overlap >= size:
+        raise ValueError("Требуется size > 0 и 0 <= overlap < size")
+    if not text.strip():
+        return []
+    chunks = []
+    for start in range(0, len(text), size - overlap):
+        chunks.append(text[start:start + size])
+        if start + size >= len(text):
+            break
+    return chunks
 
-    Перекрытие нужно, чтобы мысль, попавшая на границу нарезки, не потерялась:
-    её хвост окажется в начале следующего чанка.
 
-    Следите за двумя вещами: шаг сдвига равен size - overlap (не size), и
-    overlap обязан быть меньше size, иначе цикл не сойдётся.
-    """
-    raise NotImplementedError("П2: реализуйте нарезку с перекрытием")
+_CATEGORY_PATTERNS = {
+    "deadlines": re.compile(
+        r"\b(?:в течение|не позднее|по истечении|со дня|с момента|"
+        r"в срок|срок рассмотрения|срок выплаты|рабочих дн|календарных дн)"),
+    "refusal": re.compile(
+        r"\b(?:вправе отказать в выплате|отказ\w* в (?:выплате|возмещении)|"
+        r"не признаются страховыми|не является страховым случаем|"
+        r"не включены в застрахованные риски|не подлеж\w* возмещению|"
+        r"освобождается от выплаты|исключени\w* из (?:покрытия|страхов))"),
+    "documents": re.compile(
+        r"\b(?:документ\w*|бланк\w*|удостоверени\w*|справк\w*|"
+        r"доверенност\w*|извещени\w*|протокол\w*|свидетельств\w*)"),
+}
 
 
 def detect_category(text: str, source: str) -> str:
-    """Определить рубрику чанка.
+    """Назначить одну основную рубрику для фильтра поиска."""
+    if Path(source).name.casefold() == "reso-kasko-claim-form.pdf":
+        return "documents"
+    text = text.casefold()
+    # Срок подачи документов и исключение из покрытия важнее упоминания бланка.
+    if source == "reso-kasko-rules-2025-02-03.pdf" and re.match(r"^4\.2\.", text):
+        return "refusal"
+    for category, pattern in _CATEGORY_PATTERNS.items():
+        if pattern.search(text):
+            return category
+    return "steps"
 
-    Словарь рубрик — ваш проектный выбор, он зависит от домена. Для налогового
-    консультанта это может быть "law" | "faq" | "forms"; для ассистента абитуриента —
-    "admission" | "dormitory" | "schedule".
 
-    Достаточно правил по имени файла и ключевым словам — LLM здесь не нужна.
-    Пустых категорий быть не должно: заведите рубрику по умолчанию.
-    """
-    raise NotImplementedError("П2: реализуйте рубрикацию")
+def rule_chunks(pages: list[tuple[int, str]]):
+    """Собрать пункты через разрыв страницы, затем нарезать длинные пункты."""
+    from bisect import bisect_right
+
+    parts = []
+    offsets = []
+    numbers = []
+    boundaries = [0]
+    cursor = 0
+    # Пункт начинается с новой строки. Ссылка на пункт внутри строки его не открывает.
+    clause_start = re.compile(r"^\s*\d{1,2}(?:\.\d+){0,3}\.\s+\S")
+    for page, raw in pages:
+        # Удаляем номер до деления на блоки, сохраняя реальные номера страниц.
+        raw = re.sub(r"\A\s*\d{1,3}[ \t]*\n", "", raw, count=1)
+        lines = raw.splitlines()
+        starts = [i for i, line in enumerate(lines)
+                  if clause_start.match(line) and not re.search(r"\.{4,}", line)]
+        for first, last in zip([0, *starts], [*starts, len(lines)]):
+            part = clean_text("\n".join(lines[first:last]))
+            if not part:
+                continue
+            if first in starts and cursor:
+                boundaries.append(cursor)
+            offsets.append(cursor)
+            numbers.append(page)
+            parts.append(part)
+            cursor += len(part) + 1
+
+    document = " ".join(parts)
+    for begin, end in zip(boundaries, [*boundaries[1:], len(document)]):
+        clause = document[begin:end].rstrip()
+        # У подпунктов 4.2 основание исключения задано родительским заголовком.
+        exclusion = re.match(r"^4\.2(?:\.|\s)", clause)
+        for i, chunk in enumerate(chunk_text(clause)):
+            start = begin + i * (config.CHUNK_SIZE - config.CHUNK_OVERLAP)
+            first_page = numbers[bisect_right(offsets, start) - 1]
+            last_page = numbers[bisect_right(offsets, start + len(chunk) - 1) - 1]
+            category = "refusal" if exclusion else detect_category(chunk, "")
+            yield first_page, last_page, chunk, category
+
+
+def document_chunks(path: Path):
+    pages = READERS[path.suffix.lower()](path)
+    if path.name == "reso-kasko-rules-2025-02-03.pdf":
+        yield from rule_chunks(pages)
+    else:
+        for page, raw in pages:
+            for chunk in chunk_text(clean_text(raw)):
+                yield page, page, chunk, detect_category(chunk, path.name)
 
 
 # --- Сборка индекса: готова ---
@@ -147,26 +224,22 @@ def ingest() -> int:
     batch: dict[str, tuple[str, dict]] = {}
 
     for path in files:
-        for page, raw in READERS[path.suffix.lower()](path):
-            cleaned = clean_text(raw)
-            if not cleaned:
-                continue
+        for page, page_end, chunk, category in document_chunks(path):
+            # id детерминированный: одинаковый текст даёт один и тот же чанк,
+            # поэтому дубли не возникают даже внутри одного прогона
+            chunk_id = hashlib.sha1(
+                f"{path.name}:{page}:{chunk}".encode("utf-8")
+            ).hexdigest()
+            batch[chunk_id] = (chunk, {
+                "source": path.name,
+                "page": page,
+                "page_end": page_end,
+                "category": category,
+            })
+            total += 1
 
-            for chunk in chunk_text(cleaned):
-                # id детерминированный: одинаковый текст даёт один и тот же чанк,
-                # поэтому дубли не возникают даже внутри одного прогона
-                chunk_id = hashlib.sha1(
-                    f"{path.name}:{page}:{chunk}".encode("utf-8")
-                ).hexdigest()
-                batch[chunk_id] = (chunk, {
-                    "source": path.name,
-                    "page": page,
-                    "category": detect_category(chunk, path.name),
-                })
-                total += 1
-
-                if len(batch) >= BATCH_SIZE:
-                    _flush(collection, batch)
+            if len(batch) >= BATCH_SIZE:
+                _flush(collection, batch)
 
     _flush(collection, batch)
     return total
