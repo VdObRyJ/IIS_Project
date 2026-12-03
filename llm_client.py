@@ -28,6 +28,8 @@ llm_client.py — доступ к языковой модели за общим 
 
 import config
 from contracts import LLMClient
+import requests
+import re
 
 
 class GigaChatClient:
@@ -68,17 +70,36 @@ class OllamaClient:
         self.host = config.OLLAMA_HOST
 
     def generate(self, messages: list[dict], temperature: float = 0.3) -> str:
-        """POST на {host}/api/chat с телом {"model", "messages", "stream": False}.
+        """Получить итоговый текст одним запросом к локальному серверу."""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": temperature},
+        }
+        try:
+            response = requests.post(
+                f"{self.host.rstrip('/')}/api/chat", json=payload, timeout=(5, 180)
+            )
+            if response.status_code == 404:
+                return f"Ошибка Ollama (404): проверьте адрес сервера и наличие модели {self.model}."
+            response.raise_for_status()
+            content = response.json()["message"]["content"]
+        except (ValueError, KeyError, TypeError):
+            return "Ошибка Ollama: некорректный формат ответа сервера."
+        except requests.RequestException as error:
+            return f"Ошибка запроса к Ollama: {error}"
 
-        Ответ — в data["message"]["content"].
-        У reasoning-моделей ответ приходит с блоком <think>...</think> — решите,
-        показывать его пользователю или вырезать, и обоснуйте выбор на защите.
-        """
-        raise NotImplementedError("П4: реализуйте вызов Ollama")
+        if not isinstance(content, str):
+            return "Ошибка Ollama: поле message.content должно содержать текст."
+        # Старые шаблоны модели могут включать рассуждение прямо в content.
+        answer = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.DOTALL).strip()
+        return answer or "Ошибка Ollama: модель не вернула итоговый текст."
 
     def count_tokens(self, text: str) -> int:
         """Оценка длины в токенах — та же логика, что и в GigaChatClient."""
-        raise NotImplementedError("П4: реализуйте подсчёт токенов")
+        return (len(text) + 2) // 3 # Примерный расчёт - один токен на 3 символа
 
 
 def build_client() -> LLMClient:

@@ -21,3 +21,4 @@ test_p2.py
 check_fsm.py
 check_graph.py
 check_mcp.py
+check_p4.py
