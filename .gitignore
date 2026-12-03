@@ -22,3 +22,6 @@ check_fsm.py
 check_graph.py
 check_mcp.py
 check_p4.py
+p5_text.txt
+check_memory.py
+check_p5.py

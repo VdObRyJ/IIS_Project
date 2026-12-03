@@ -28,6 +28,7 @@ from datetime import datetime
 
 import config
 from contracts import Message
+from contextlib import closing
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -52,7 +53,8 @@ def create_schema() -> None:
     Подсказка: SCHEMA выше уже написана — выполните её и не забудьте commit().
     """
     # TODO (П5): выполнить SCHEMA
-    return None
+    with closing(connect()) as conn, conn:
+        conn.execute(SCHEMA)
 
 
 def save(session_id: str, role: str, content: str) -> None:
@@ -63,7 +65,15 @@ def save(session_id: str, role: str, content: str) -> None:
     иначе получите SQL-инъекцию в дополнение к prompt-инъекции из П7.
     """
     # TODO (П5): вставить реплику в messages
-    return None
+    timestamp = datetime.now().isoformat(timespec="seconds")
+    with closing(connect()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO messages (session_id, role, content, timestamp)
+            VALUES (?, ?, ?, ?)
+            """,
+            (session_id, role, content, timestamp),
+        )
 
 
 def window(session_id: str, n: int = config.MEMORY_WINDOW) -> list[Message]:
@@ -73,10 +83,32 @@ def window(session_id: str, n: int = config.MEMORY_WINDOW) -> list[Message]:
     Разверните результат перед возвратом, иначе LLM прочитает диалог задом наперёд.
     """
     # TODO (П5): выбрать последние n сообщений сессии
-    return []
+    if n <= 0:
+        return []
+
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            """
+            SELECT role, content, timestamp
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (session_id, n),
+        ).fetchall()
+
+    return [
+        Message(role=role, content=content, timestamp=timestamp)
+        for role, content, timestamp in reversed(rows)
+    ]
 
 
 def clear(session_id: str) -> None:
     """Удалить историю сессии. Нужна кнопке очистки в app.py (П6)."""
     # TODO (П5): удалить реплики сессии
-    return None
+    with closing(connect()) as conn, conn:
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ?",
+            (session_id,),
+        )
