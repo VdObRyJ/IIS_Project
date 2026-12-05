@@ -67,13 +67,6 @@ class Orchestrator:
     }
     INTENT_TO_ROLE: dict[str, str] = {"question": "analyst", "clarify_case": "clarifier"}
 
-    # Самостоятельные реплики без указания действия или этапа урегулирования.
-    _VAGUE_REQUEST = re.compile(
-        r"(?:а |и )?(?:в моем случае|как (?:мне )?быть|что теперь|что дальше|"
-        r"если иначе|что насчет меня|сколько (?:еще )?ждать|какой срок|"
-        r"какие (?:там )?сроки|когда уже|что (?:мне )?подавать)"
-    )
-
     def __init__(self):
         self.tools = MCPTools()
         self.llm = build_client()
@@ -84,11 +77,27 @@ class Orchestrator:
 
     # --- Ваша часть (П3) ---
 
+    _CLARIFY_PATTERNS = (
+        re.compile(
+            r"\b(?:в моем случае|как (?:мне )?быть|что теперь|что дальше|"
+            r"если иначе|что насчет меня|сколько (?:еще )?ждать|какой срок|"
+            r"какие (?:там )?сроки|когда уже|что (?:мне )?подавать|а если)\b"
+        ),
+    )
+    _CLARIFY_MAX_WORDS = 8
+
     def detect_intent(self, text: str) -> str:
-        """Вернуть приоритетный интент, для остальных реплик — общий вопрос."""
-        normalized = " ".join(text.casefold().replace("ё", "е").split()).strip(" .,!?:;…")
-        if self._VAGUE_REQUEST.fullmatch(normalized):
+        """Определить интент реплики по правилам; по умолчанию — 'question'."""
+        normalized = " ".join((text or "").casefold().replace("ё", "е").split()).strip(" .,!?:;…")
+        if not normalized:
+            return "question"
+
+        words = normalized.split()
+        if len(words) <= self._CLARIFY_MAX_WORDS and any(
+            pattern.search(normalized) for pattern in self._CLARIFY_PATTERNS
+        ):
             return "clarify_case"
+
         return "question"
 
     # --- Готовая механика: менять не нужно ---
